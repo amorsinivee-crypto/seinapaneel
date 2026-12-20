@@ -27,7 +27,18 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import android.graphics.Rect;
+import android.graphics.YuvImage;
+import android.net.wifi.WifiManager;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.security.SecureRandom;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Taustateenus: esikaamera liikumisandur, valgusandur ja aku.
@@ -53,6 +64,14 @@ public class PanelService extends Service implements Camera.PreviewCallback, Sen
     private float reportedLux = -1;
     private long luxReportedAt = 0;
     private SensorManager sensors;
+
+    // Kaamera viimane kaader kohalikus võrgus vaatamiseks.
+    private static final int HTTP_PORT = 2324;
+    private final Object snapshotLock = new Object();
+    private byte[] snapshot;
+    private int snapshotW, snapshotH;
+    private ServerSocket server;
+    private Thread serverThread;
 
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override
@@ -119,6 +138,113 @@ public class PanelService extends Service implements Camera.PreviewCallback, Sen
         }
         handler.postDelayed(tick, 2000);
         handler.postDelayed(periodic, 10000);
+        startServer();
+    }
+
+    /** Juhuslik võti, ilma milleta kaamera pilti ei anta. */
+    private String key() {
+        SharedPreferences p = prefs();
+        String k = p.getString("camera_key", null);
+        if (k == null) {
+            String chars = "abcdefghijkmnpqrstuvwxyz23456789";
+            SecureRandom r = new SecureRandom();
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < 16; i++) {
+                b.append(chars.charAt(r.nextInt(chars.length())));
+            }
+            k = b.toString();
+            p.edit().putString("camera_key", k).apply();
+        }
+        return k;
+    }
+
+    @SuppressWarnings("deprecation")
+    private String ip() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            int a = wm.getConnectionInfo().getIpAddress();
+            if (a == 0) {
+                return null;
+            }
+            return String.format(Locale.ROOT, "%d.%d.%d.%d", a & 0xff, (a >> 8) & 0xff, (a >> 16) & 0xff, (a >> 24) & 0xff);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String cameraUrl() {
+        String ip = ip();
+        return ip == null ? null : "http://" + ip + ":" + HTTP_PORT + "/snapshot.jpg?key=" + key();
+    }
+
+    /** Väike veebiserver: /snapshot.jpg?key=… annab kaamera viimase kaadri. */
+    private void startServer() {
+        final String k = key();
+        serverThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    server = new ServerSocket(HTTP_PORT);
+                    while (!server.isClosed()) {
+                        Socket s = server.accept();
+                        try {
+                            s.setSoTimeout(5000);
+                            serve(s, k);
+                        } catch (Exception ignored) {
+                        } finally {
+                            try {
+                                s.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Veebiserver peatus", e);
+                }
+            }
+        }, "seinapaneel-http");
+        serverThread.setDaemon(true);
+        serverThread.start();
+    }
+
+    private void serve(Socket s, String k) throws Exception {
+        InputStream in = s.getInputStream();
+        StringBuilder line = new StringBuilder();
+        int c;
+        while ((c = in.read()) != -1 && c != '\n' && line.length() < 2048) {
+            line.append((char) c);
+        }
+        String req = line.toString().trim();
+        String path = "";
+        String[] parts = req.split(" ");
+        if (parts.length >= 2) {
+            path = parts[1];
+        }
+        OutputStream out = s.getOutputStream();
+        if (!path.startsWith("/snapshot.jpg") || !path.contains("key=" + k)) {
+            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes("US-ASCII"));
+            out.flush();
+            return;
+        }
+        byte[] jpeg = null;
+        synchronized (snapshotLock) {
+            if (snapshot != null && snapshotW > 0) {
+                YuvImage img = new YuvImage(snapshot, ImageFormat.NV21, snapshotW, snapshotH, null);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                img.compressToJpeg(new Rect(0, 0, snapshotW, snapshotH), 85, bos);
+                jpeg = bos.toByteArray();
+            }
+        }
+        if (jpeg == null) {
+            out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nKaamera pilt puudub (liikumisandur v\u00e4ljas?)".getBytes("UTF-8"));
+            out.flush();
+            return;
+        }
+        String head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+                + jpeg.length + "\r\nConnection: close\r\n\r\n";
+        out.write(head.getBytes("US-ASCII"));
+        out.write(jpeg);
+        out.flush();
     }
 
     @Override
@@ -130,6 +256,12 @@ public class PanelService extends Service implements Camera.PreviewCallback, Sen
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         closeCamera();
+        try {
+            if (server != null) {
+                server.close();
+            }
+        } catch (Exception ignored) {
+        }
         try {
             unregisterReceiver(battery);
             unregisterReceiver(screen);
@@ -252,6 +384,14 @@ public class PanelService extends Service implements Camera.PreviewCallback, Sen
         if (data != null && now - lastFrame >= FRAME_INTERVAL_MS) {
             lastFrame = now;
             analyse(data);
+            synchronized (snapshotLock) {
+                if (snapshot == null || snapshot.length != data.length) {
+                    snapshot = new byte[data.length];
+                }
+                System.arraycopy(data, 0, snapshot, 0, data.length);
+                snapshotW = frameW;
+                snapshotH = frameH;
+            }
         }
         if (cam != null && data != null) {
             cam.addCallbackBuffer(data);
@@ -340,6 +480,10 @@ public class PanelService extends Service implements Camera.PreviewCallback, Sen
         report("motion", motion ? "on" : "off");
         if (lux >= 0) {
             report("light", String.valueOf(Math.round(lux)));
+        }
+        String url = cameraUrl();
+        if (url != null) {
+            report("camera_url", url);
         }
     }
 

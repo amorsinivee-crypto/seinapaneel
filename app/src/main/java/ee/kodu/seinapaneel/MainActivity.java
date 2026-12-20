@@ -60,6 +60,8 @@ public class MainActivity extends Activity {
         TARGETS.put("motion", "input_boolean.seinapaneel_liikumine");
         TARGETS.put("screen", "input_boolean.seinapaneel_ekraan");
         TARGETS.put("charging", "input_boolean.seinapaneel_laeb");
+        TARGETS.put("camera_url", "input_text.seinapaneel_kaamera");
+        TARGETS.put("lock", "input_boolean.seinapaneel_lukk");
     }
 
     private static final String COMMAND_ENTITY = "input_text.seinapaneel_kask";
@@ -99,12 +101,56 @@ public class MainActivity extends Activity {
     private int notReadyChecks = 0;
     private int cornerTaps = 0;
     private long firstTap = 0;
+    private int rightTaps = 0;
+    private long rightFirstTap = 0;
+
+    // Lukurežiim: lapsed ei pääse rakendusest välja.
+    private static final long UNLOCK_MS = 10 * 60 * 1000;
+    private boolean locked = true;
+    private long unlockUntil = 0;
+    private boolean allowLeave = false;
+    private boolean dialogOpen = false;
+    private TextView lockBanner;
+
+    /** Teeb Home Assistanti nupuikoonid alati ümaraks (ka siis, kui card-mod jõuab hiljem). */
+    private static final String ROUND_JS =
+            "(function(){var n=0;function w(r){if(!r)return;var a=r.querySelectorAll('*');"
+            + "for(var i=0;i<a.length;i++){var e=a[i];if(e.tagName==='HA-TILE-ICON'&&e.shadowRoot){"
+            + "var c=e.shadowRoot.querySelector('.container');if(c&&c.style.borderRadius!=='50%'){"
+            + "c.style.borderRadius='50%';n++;}}if(e.shadowRoot)w(e.shadowRoot);}}"
+            + "w(document);return n;})()";
 
     private final Runnable bridgeLoop = new Runnable() {
         @Override
         public void run() {
             bind();
+            web.evaluateJavascript(ROUND_JS, null);
             handler.postDelayed(this, 10000);
+        }
+    };
+
+    private final Runnable lockLoop = new Runnable() {
+        @Override
+        public void run() {
+            if (!locked && SystemClock.elapsedRealtime() >= unlockUntil) {
+                lock();
+            }
+            updateBanner();
+            handler.postDelayed(this, 15000);
+        }
+    };
+
+    private final Runnable backToFront = new Runnable() {
+        @Override
+        public void run() {
+            if (locked && !allowLeave && Panel.screenOn(MainActivity.this)) {
+                Intent i = new Intent(MainActivity.this, MainActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                try {
+                    startActivity(i);
+                } catch (Exception ignored) {
+                }
+            }
         }
     };
 
@@ -205,6 +251,32 @@ public class MainActivity extends Activity {
         });
         root.addView(corner, new FrameLayout.LayoutParams(dp(70), dp(70), Gravity.TOP | Gravity.START));
 
+        // Nähtamatu nurk paremal üleval: 7 puudutust küsib lukurežiimist väljumist.
+        View rightCorner = new View(this);
+        rightCorner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rightCornerTap();
+            }
+        });
+        root.addView(rightCorner, new FrameLayout.LayoutParams(dp(70), dp(70), Gravity.TOP | Gravity.END));
+
+        lockBanner = new TextView(this);
+        lockBanner.setTextColor(Color.WHITE);
+        lockBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        lockBanner.setBackgroundColor(0xCC3E6AE1);
+        lockBanner.setPadding(dp(14), dp(6), dp(14), dp(6));
+        lockBanner.setVisibility(View.GONE);
+        lockBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                lock();
+            }
+        });
+        root.addView(lockBanner, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
         setContentView(root);
         hideSystemUi();
         applyBrightness(Panel.prefs(this).getInt(Panel.KEY_BRIGHTNESS, -1));
@@ -227,22 +299,38 @@ public class MainActivity extends Activity {
         handler.postDelayed(watchdog, 30000);
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            allowLeave = true;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
         } else {
             Panel.startService(this);
         }
+
+        // Käivitamisel alati lukus.
+        lock();
+        handler.postDelayed(lockLoop, 15000);
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        allowLeave = false;
         Panel.startService(this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        handler.removeCallbacks(backToFront);
         hideSystemUi();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (locked && !allowLeave) {
+            handler.removeCallbacks(backToFront);
+            handler.postDelayed(backToFront, 400);
+        }
     }
 
     @Override
@@ -250,6 +338,113 @@ public class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             hideSystemUi();
+        } else if (locked && !allowLeave && !dialogOpen) {
+            // Teavituste riba või kiirseaded avati: sulge kohe.
+            closeSystemDialogs();
+        }
+    }
+
+    private void closeSystemDialogs() {
+        try {
+            sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+        } catch (Exception ignored) {
+        }
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (locked && !allowLeave && !hasWindowFocus()) {
+                    try {
+                        sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, 300);
+    }
+
+    private boolean deviceOwner() {
+        DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+        return dpm != null && dpm.isDeviceOwnerApp(getPackageName());
+    }
+
+    /** Lülitab lukurežiimi sisse. */
+    void lock() {
+        locked = true;
+        unlockUntil = 0;
+        allowLeave = false;
+        if (deviceOwner()) {
+            try {
+                DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+                dpm.setLockTaskPackages(Panel.admin(this), new String[]{getPackageName()});
+                startLockTask();
+            } catch (Exception ignored) {
+            }
+        }
+        updateBanner();
+        report("lock", "on");
+        hideSystemUi();
+    }
+
+    /** Lukurežiim maha 10 minutiks. */
+    void unlock() {
+        locked = false;
+        unlockUntil = SystemClock.elapsedRealtime() + UNLOCK_MS;
+        handler.removeCallbacks(backToFront);
+        if (deviceOwner()) {
+            try {
+                stopLockTask();
+            } catch (Exception ignored) {
+            }
+        }
+        updateBanner();
+        report("lock", "off");
+    }
+
+    private void updateBanner() {
+        if (lockBanner == null) {
+            return;
+        }
+        if (locked) {
+            lockBanner.setVisibility(View.GONE);
+        } else {
+            long left = Math.max(0, unlockUntil - SystemClock.elapsedRealtime());
+            long min = (left + 59999) / 60000;
+            lockBanner.setText("Lukk maas · lukustub " + min + " min pärast · puuduta, et kohe lukustada");
+            lockBanner.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void rightCornerTap() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - rightFirstTap > 4000) {
+            rightFirstTap = now;
+            rightTaps = 0;
+        }
+        if (++rightTaps >= 7) {
+            rightTaps = 0;
+            if (!locked) {
+                lock();
+                return;
+            }
+            dialogOpen = true;
+            new AlertDialog.Builder(this)
+                    .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                        @Override
+                        public void onDismiss(android.content.DialogInterface d) {
+                            dialogOpen = false;
+                            hideSystemUi();
+                        }
+                    })
+                    .setTitle("Lukurežiim")
+                    .setMessage("Välju lukurežiimist? Lukk läheb 10 minuti pärast ise uuesti peale.")
+                    .setPositiveButton("Välju", new android.content.DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int which) {
+                            unlock();
+                        }
+                    })
+                    .setNegativeButton("Tühista", null)
+                    .show();
         }
     }
 
@@ -443,6 +638,12 @@ public class MainActivity extends Activity {
                 } catch (NumberFormatException ignored) {
                 }
                 break;
+            case "lock":
+                lock();
+                break;
+            case "unlock":
+                unlock();
+                break;
             case "status":
                 if (PanelService.instance != null) {
                     PanelService.instance.reportAll();
@@ -491,7 +692,10 @@ public class MainActivity extends Activity {
                 continue;
             }
             String v = en.getValue();
-            if (entity.startsWith("input_boolean.")) {
+            if (entity.startsWith("input_text.")) {
+                js.append("__spCall('input_text','set_value',{entity_id:'").append(entity)
+                        .append("',value:").append(org.json.JSONObject.quote(v)).append("});");
+            } else if (entity.startsWith("input_boolean.")) {
                 js.append("__spCall('input_boolean','").append("on".equals(v) ? "turn_on" : "turn_off")
                         .append("',{entity_id:'").append(entity).append("'});");
             } else {
@@ -524,6 +728,10 @@ public class MainActivity extends Activity {
         }
         if (++cornerTaps >= 7) {
             cornerTaps = 0;
+            if (locked) {
+                // Lukus olles seadeid ei avata.
+                return;
+            }
             showSettings();
         }
     }
@@ -591,6 +799,19 @@ public class MainActivity extends Activity {
                 i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
                         "Seinapaneel saab ekraani Home Assistanti käsul päriselt välja lülitada.");
                 startActivity(i);
+            }
+        });
+        TextView overlay = new TextView(this);
+        overlay.setText(Settings.canDrawOverlays(this)
+                ? "Lukurežiimi luba (teiste rakenduste peal kuvamine): lubatud"
+                : "Lukurežiimi luba: EI OLE lubatud – ilma selleta saab lukust mööda (vajuta allpool nuppu)");
+        overlay.setPadding(0, dp(12), 0, 0);
+        box.addView(overlay);
+        addButton(box, "Luba lukurežiim (kuvamine teiste rakenduste peal)", new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
             }
         });
         addButton(box, "Vali avaekraani rakendus", new Runnable() {
