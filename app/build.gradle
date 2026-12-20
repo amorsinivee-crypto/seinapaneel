@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+def runNumber = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as Integer
+
+android {
+    namespace 'ee.kodu.seinapaneel'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'ee.kodu.seinapaneel'
+        minSdk 26
+        targetSdk 30
+        versionCode runNumber
+        versionName "1.0.${runNumber}"
+    }
+
+    signingConfigs {
+        panel {
+            storeFile file('seinapaneel.jks')
+            storePassword 'seinapaneel'
+            keyAlias 'seinapaneel'
+            keyPassword 'seinapaneel'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.panel
+        }
+        debug {
+            signingConfig signingConfigs.panel
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
